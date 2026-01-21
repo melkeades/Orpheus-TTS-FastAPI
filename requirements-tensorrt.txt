@@ -1,0 +1,48 @@
+# TensorRT-LLM Requirements for Orpheus TTS
+# ==========================================
+# Install these INSTEAD OF the main requirements.txt if using TensorRT-LLM backend
+#
+# Prerequisites:
+# - CUDA 12.x
+# - cuDNN 8.9+
+# - TensorRT 10.x+
+# - Python 3.10-3.12
+# - libopenmpi-dev (apt-get install libopenmpi-dev)
+#
+# Installation:
+# 1. Create a fresh Python environment:
+#    uv venv --python 3.10 && source .venv/bin/activate
+#    OR
+#    conda create -n trt python=3.10 && conda activate trt
+#
+# 2. Install TensorRT-LLM first (large package, ~2GB):
+#    pip install tensorrt-llm
+#
+# 3. Install remaining requirements:
+#    pip install -r requirements-tensorrt.txt
+#
+# Note: TensorRT-LLM builds and caches engines on first run (10-15 min)
+
+# TensorRT-LLM (install separately first)
+# tensorrt-llm>=0.12.0
+
+# Core dependencies (shared with vLLM setup)
+fastapi>=0.100.0
+uvicorn>=0.23.0
+python-dotenv>=1.0.0
+pydantic>=2.0.0
+transformers>=4.40.0
+torch>=2.0.0
+torchaudio>=2.0.0
+huggingface-hub>=0.20.0
+snac>=1.2.0
+soundfile>=0.12.0
+scipy>=1.10.0
+numpy>=1.24.0
+
+# Audio analysis
+opencv-python-headless>=4.8.0
+
+# Async support
+aiohttp>=3.8.0
+httpx>=0.24.0

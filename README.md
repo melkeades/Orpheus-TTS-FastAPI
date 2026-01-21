@@ -1,14 +1,18 @@
 # Orpheus TTS FastAPI Server (Async)
 
-A high-performance, production-ready FastAPI-based server that provides OpenAI-compatible Text-to-Speech (TTS) endpoints using the [Orpheus TTS](https://github.com/canopyai/Orpheus-TTS) model with advanced error detection and async parallel processing. This project uses the original `orpheus-speech` python package with vLLM backend, loading the model in bfloat16 by default (with float16/float32 options). Using higher precision formats requires more VRAM but eliminates audio quality issues and artifacts commonly found in quantized models or alternative inference engines.
+A high-performance, production-ready FastAPI-based server that provides OpenAI-compatible Text-to-Speech (TTS) endpoints using the [Orpheus TTS](https://github.com/canopyai/Orpheus-TTS) model with advanced error detection and async parallel processing. 
+
+**Now with dual backend support:** Choose between **TensorRT-LLM** (default, ~20% faster TTFB) or **vLLM** for inference. The server automatically falls back to vLLM if TensorRT-LLM is not available.
 
 The server features sophisticated multi-stage error detection, adaptive retry logic, and comprehensive debugging tools to ensure reliable, high-quality audio generation. Supports async parallel chunk processing with intelligent text chunking that preserves dialogue and narrative flow.
 
 ## 🚀 Features
 
 - **OpenAI-compatible API**: Drop-in replacement for OpenAI's TTS API
+- **Dual Backend Support**: TensorRT-LLM (fastest) or vLLM (broad compatibility)
+- **FP8 Quantization**: Support for FP8 quantized models with TensorRT-LLM
 - **Async Parallel Processing**: Process multiple text chunks simultaneously for faster generation
-- **Direct vLLM Integration**: Uses vLLM's AsyncLLMEngine for optimal performance
+- **Direct Engine Integration**: Uses TensorRT-LLM or vLLM's AsyncLLMEngine for optimal performance
 - **Intelligent Text Chunking**: Preserves dialogue, attribution, and narrative flow
 - **Complete Audio Files**: Returns complete WAV files optimized for quality
 - **Advanced Error Detection**: Multi-stage analysis prevents audio artifacts and quality issues
@@ -29,6 +33,11 @@ The server follows a modular architecture with specialized components:
 - **`audio_decoder.py`**: SNAC-based audio decoding with custom exception handling
 - **`text_processor.py`**: Intelligent text chunking that preserves dialogue and narrative flow
 - **`audio_analysis.py`**: Comprehensive audio quality analysis using spectrograms and cross-correlation
+- **`engines/`**: Inference backend abstraction layer
+  - `base_engine.py`: Abstract base class for inference engines
+  - `trt_engine.py`: TensorRT-LLM backend implementation
+  - `vllm_engine.py`: vLLM backend implementation
+  - `engine_factory.py`: Factory for backend selection and creation
 
 ### Async Processing Pipeline
 ```
@@ -37,7 +46,9 @@ The server follows a modular architecture with specialized components:
 ├─────────────────────────────────────────────────┤
 │ Text Processing & Chunking (Intelligent)        │
 ├─────────────────────────────────────────────────┤
-│ Parallel Token Generation (vLLM AsyncEngine)    │
+│ Backend Selection (TensorRT-LLM or vLLM)        │
+├─────────────────────────────────────────────────┤
+│ Parallel Token Generation (Async Engine)        │
 ├─────────────────────────────────────────────────┤
 │ Multi-Stage Error Detection:                    │
 │ • Token Repetition Detection                    │
@@ -54,6 +65,16 @@ The server follows a modular architecture with specialized components:
 │ Debug/Success Logging (Optional)                │
 └─────────────────────────────────────────────────┘
 ```
+
+### Backend Comparison
+
+| Feature | TensorRT-LLM | vLLM |
+|---------|--------------|------|
+| TTFB (Time-to-First-Byte) | <160ms | ~200ms |
+| FP8 Support | ✅ Native | ✅ Via model |
+| First-run Setup | Engine build (10-15 min) | Instant |
+| Memory Efficiency | High | High |
+| Compatibility | NVIDIA GPUs only | Broader |
 
 ### Key Improvements Over Sync Version
 - **4x faster** for long texts (parallel chunk processing)
@@ -83,31 +104,78 @@ The server follows a modular architecture with specialized components:
 ### Prerequisites
 
 - CUDA-capable GPU (minimum 16GB VRAM recommended)
+- CUDA 12.x (for TensorRT-LLM)
 - Sufficient disk space for model downloads
 
-### Install Dependencies
+### Option 1: TensorRT-LLM Backend (Recommended - Fastest)
 
-1. Install uv 
+TensorRT-LLM provides ~20% faster TTFB but requires additional setup.
+
+1. Install system dependencies:
+```bash
+# Ubuntu/Debian
+sudo apt-get install libopenmpi-dev
+```
+
+2. Install uv and create environment:
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+uv venv --python 3.10
+source .venv/bin/activate
+```
+
+3. Install TensorRT-LLM (large package, ~2GB):
+```bash
+pip install tensorrt-llm
+```
+
+4. Install remaining dependencies:
+```bash
+uv pip install -r requirements-tensorrt.txt
+```
+
+5. Get access to the Orpheus model from [HuggingFace](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft) and login:
+```bash
+huggingface-cli login
+```
+
+6. **Pre-build the TensorRT engine** (recommended, avoids 10-15 min wait on first request):
+```bash
+python build_trt_engine.py
+```
+
+### Option 2: vLLM Backend (Broad Compatibility)
+
+vLLM works out of the box with minimal setup.
+
+1. Install uv:
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
+
 2. Create a virtual environment with Python 3.12:
 ```bash
 uv venv --python 3.12
 ```
+
 3. Activate the virtual environment:
 ```bash
 source .venv/bin/activate
 ```
-4. Install dependencies
+
+4. Install dependencies:
 ```bash
-# Install the required packages
 uv pip install -r requirements.txt
 ```
-5. Get access to the Orpheus model from [here](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft)
-6. Login to Huggingface using the CLI after gaining access to the repo
+
+5. Get access to the Orpheus model from [HuggingFace](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft) and login:
 ```bash
 huggingface-cli login
+```
+
+6. Set backend to vLLM in `.env`:
+```bash
+TTS_BACKEND="vllm"
 ```
 
 ## 🔧 Configuration
@@ -120,6 +188,34 @@ The server supports extensive configuration through environment variables. Copy 
 cp .env.sample .env
 # Edit .env with your preferred settings
 ```
+
+### Key Configuration Options
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `TTS_BACKEND` | `tensorrt` | Inference backend: `tensorrt` or `vllm` |
+| `TTS_MODEL_NAME` | `canopylabs/orpheus-tts-0.1-finetune-prod` | Model name or path |
+| `TTS_DTYPE` | `bfloat16` | Data type: `bfloat16`, `float16`, `fp8` |
+| `TTS_TEMPERATURE` | `0.4` | Sampling temperature (0.0-2.0) |
+| `TTS_TOP_P` | `0.9` | Top-p nucleus sampling |
+| `TTS_REPETITION_PENALTY` | `1.1` | Repetition penalty |
+| `TTS_MAX_TOKENS` | `4096` | Maximum tokens per request |
+
+#### TensorRT-LLM Specific
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `TRT_MAX_BATCH_SIZE` | `4` | Maximum concurrent requests |
+| `TRT_MAX_SEQ_LEN` | `8192` | Maximum sequence length |
+| `TRT_FREE_GPU_MEMORY_FRACTION` | `0.6` | GPU memory for KV cache |
+
+#### vLLM Specific
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `VLLM_GPU_MEMORY_UTILIZATION` | `0.9` | GPU memory fraction |
+| `VLLM_TENSOR_PARALLEL_SIZE` | `1` | Number of GPUs |
+| `VLLM_MAX_NUM_SEQS` | `64` | Maximum concurrent sequences |
 
 ## 🎯 Usage
 
@@ -273,65 +369,88 @@ This project follows the same license as the original Orpheus TTS repository.
 ## 🔗 Links
 
 - [Original Orpheus TTS Repository](https://github.com/canopyai/Orpheus-TTS)
+- [TensorRT-LLM Orpheus Streaming Reference](https://github.com/taresh18/orpheus-streaming)
 - [OpenAI TTS API Documentation](https://platform.openai.com/docs/guides/text-to-speech)
 - [FastAPI Documentation](https://fastapi.tiangolo.com/)
+- [TensorRT-LLM Documentation](https://nvidia.github.io/TensorRT-LLM/)
 - [vLLM Documentation](https://docs.vllm.ai/)
 
 ## 🔍 Troubleshooting
 
 ### Common Issues
 
-1. **Model Loading Fails**
+1. **TensorRT-LLM Engine Build Fails**
+   - Ensure CUDA 12.x is installed: `nvcc --version`
+   - Check TensorRT installation: `python -c "import tensorrt_llm; print(tensorrt_llm.__version__)"`
+   - Verify GPU memory (needs ~16GB for build)
+   - Run `python build_trt_engine.py` to see detailed errors
+   - Try with vLLM backend: `TTS_BACKEND="vllm"`
+
+2. **Model Loading Fails**
    - Ensure sufficient GPU memory (min 14GB)
    - Check CUDA installation and compatibility
    - Verify internet connection for model downloads
-   - Adjust `TTS_GPU_MEMORY_UTILIZATION` if OOM errors occur
+   - Adjust `VLLM_GPU_MEMORY_UTILIZATION` or `TRT_FREE_GPU_MEMORY_FRACTION` if OOM errors occur
 
-2. **Out of Memory Errors**
-   - Reduce `TTS_GPU_MEMORY_UTILIZATION` (try 0.8 or 0.7)
-   - Decrease `TTS_MAX_MODEL_LEN` (try 6144 or 4096)
+3. **Out of Memory Errors**
+   - For vLLM: Reduce `VLLM_GPU_MEMORY_UTILIZATION` (try 0.8 or 0.7)
+   - For TensorRT: Reduce `TRT_FREE_GPU_MEMORY_FRACTION` (try 0.5)
+   - Decrease `TTS_MAX_MODEL_LEN` or `TRT_MAX_SEQ_LEN` (try 4096)
    - Switch to `TTS_DTYPE="float16"` for lower VRAM usage
 
-3. **Token Repetition Errors**
+4. **Token Repetition Errors**
    - Check debug logs in `debug_audio_errors/` for pattern analysis
    - Increase `TTS_REPETITION_PENALTY` (try 1.2-1.5)
    - Adjust `TTS_TEMPERATURE` (try 0.3-0.5 for more variety)
    - Reduce `TTS_MAX_TOKENS` if hitting generation limits
    - Enable debug logging to analyze token patterns
 
-4. **Audio Duration Outliers**
+5. **Audio Duration Outliers**
    - Check `debug_audio_errors/` for duration analysis
    - Lower `TTS_TEMPERATURE` (try 0.1-0.2) for more consistent output
    - Increase `TTS_REPETITION_PENALTY` (try 1.3+) to prevent loops
    - Adjust `TTS_TOP_P` (try 0.7-0.8) for more focused generation
    - Review text for emotion tags that may extend duration
 
-5. **Audio Quality Issues (Silence/Stretching/Repetition)**
+6. **Audio Quality Issues (Silence/Stretching/Repetition)**
    - Enable `ENABLE_DEBUG_SAVING=true` to save problematic audio
    - Check `debug_audio_errors/` for quality metrics
    - Adjust `TTS_TEMPERATURE` and `TTS_REPETITION_PENALTY`
    - Use audio analysis tool: `python audio_analysis.py <audio_file>`
    - Consider text preprocessing for emotion tags
 
-6. **Slow Performance**
+7. **Slow Performance**
+   - Use TensorRT-LLM backend: `TTS_BACKEND="tensorrt"`
+   - Pre-build engine: `python build_trt_engine.py`
    - Increase `TTS_MAX_WORKERS` (try 16+)
    - Ensure GPU is being used (`nvidia-smi`)
    - Check if text is being chunked properly
-   - Verify `TTS_GPU_MEMORY_UTILIZATION` isn't too low
-   - Monitor chunk processing times in logs
 
-7. **Engine Shutdown Errors**
+8. **Engine Shutdown Errors (vLLM)**
    - Ensure using V0 engine: `VLLM_USE_V1="0"`
    - Don't overload with too many parallel requests
    - Monitor GPU memory usage
-   - Check `TTS_TENSOR_PARALLEL_SIZE` matches available GPUs
+   - Check `VLLM_TENSOR_PARALLEL_SIZE` matches available GPUs
 
-8. **Poor Audio Quality**
-   - Try `TTS_DTYPE="float32"` for highest quality
+9. **Poor Audio Quality**
+   - Try `TTS_DTYPE="float32"` for highest quality (vLLM)
+   - Use FP8 model with TensorRT-LLM for best speed/quality
    - Adjust `TTS_TEMPERATURE` (lower = more consistent)
    - Tune `TTS_REPETITION_PENALTY` (higher = less repetitive)
    - Check `TTS_TOP_P` settings (0.8-0.95 range)
-   - Enable success logging to analyze good generations
+
+### Backend-Specific Notes
+
+#### TensorRT-LLM
+- First run builds and caches the engine (10-15 minutes)
+- Use `python build_trt_engine.py` to pre-build
+- FP8 models provide best performance
+- Requires CUDA 12.x and compatible GPU
+
+#### vLLM
+- No pre-build required, works immediately
+- Set `VLLM_USE_V1="0"` for stability
+- Good fallback when TensorRT-LLM unavailable
 
 ### Debug Tools
 
@@ -342,6 +461,7 @@ The server includes comprehensive debugging tools:
 - **Audio Analysis**: Use `python audio_analysis.py <file.wav>` for quality analysis
 - **Token Inspection**: Check `debug_audio_success/` for reproducibility data
 - **Metadata Logging**: Full generation statistics and error analysis
+- **Engine Pre-build**: Use `python build_trt_engine.py` to pre-build TensorRT engines
 
 Enable debugging with environment variables:
 ```bash

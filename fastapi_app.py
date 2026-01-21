@@ -23,11 +23,13 @@ from dotenv import load_dotenv
 # Import our new modules
 from audio_decoder import initialize_snac_model, shutdown_snac_model, tokens_decoder
 from audio_generator import (
-    OrpheusModelExtended, 
+    create_tts_engine,
     generate_speech_tokens_direct, 
     generate_speech_chunks,
     tokens_to_audio_file
 )
+from engines import get_engine_type
+from engines.engine_factory import get_available_backends
 from text_processor import split_text_into_sentences, create_batches
 
 load_dotenv()
@@ -49,13 +51,10 @@ def get_dtype_from_string(dtype_str: str) -> torch.dtype:
         return torch.bfloat16
     return dtype_map[dtype_str]
 
-# Model Configuration
+# Model Configuration (read from env, engine factory handles the rest)
 MODEL_NAME = os.getenv("TTS_MODEL_NAME", "canopylabs/orpheus-tts-0.1-finetune-prod")
-DTYPE = get_dtype_from_string(os.getenv("TTS_DTYPE", "bfloat16"))
-MAX_MODEL_LEN = int(os.getenv("TTS_MAX_MODEL_LEN", "8192"))
-TENSOR_PARALLEL_SIZE = int(os.getenv("TTS_TENSOR_PARALLEL_SIZE", "1"))
-GPU_MEMORY_UTILIZATION = float(os.getenv("TTS_GPU_MEMORY_UTILIZATION", "0.9"))
-MAX_NUM_SEQS = int(os.getenv("TTS_MAX_NUM_SEQS", "32"))
+BACKEND = os.getenv("TTS_BACKEND", "tensorrt")
+DTYPE = os.getenv("TTS_DTYPE", "bfloat16")
 
 # Performance Configuration  
 MAX_WORKERS = int(os.getenv("TTS_MAX_WORKERS", "16"))
@@ -79,17 +78,14 @@ logger = logging.getLogger(__name__)
 # Log configuration on startup
 logger.info("🔧 Configuration loaded:")
 logger.info(f"   Model: {MODEL_NAME}")
+logger.info(f"   Backend: {BACKEND}")
 logger.info(f"   Dtype: {DTYPE}")
-logger.info(f"   Max Model Length: {MAX_MODEL_LEN}")
-logger.info(f"   Tensor Parallel Size: {TENSOR_PARALLEL_SIZE}")
-logger.info(f"   GPU Memory Utilization: {GPU_MEMORY_UTILIZATION}")
 logger.info(f"   Max Workers: {MAX_WORKERS}")
 logger.info(f"   SNAC Device: {SNAC_DEVICE}")
 logger.info(f"   Temperature: {DEFAULT_TEMPERATURE}")
 logger.info(f"   Top P: {DEFAULT_TOP_P}")
 logger.info(f"   Repetition Penalty: {DEFAULT_REPETITION_PENALTY}")
 logger.info(f"   Max Tokens: {DEFAULT_MAX_TOKENS}")
-logger.info(f"   Max Num Sequences: {MAX_NUM_SEQS}")
 
 # Global engine variable
 engine = None
@@ -99,21 +95,23 @@ executor = None
 async def lifespan(app: FastAPI):
     """FastAPI lifespan context manager for startup and shutdown events"""
     # Startup
-    logger.info("🚀 Loading Orpheus TTS model...")
     global engine, executor
+    
+    # Log available backends
+    available_backends = get_available_backends()
+    selected_backend = get_engine_type()
+    logger.info(f"🔧 Available backends: {available_backends}")
+    logger.info(f"🔧 Selected backend: {selected_backend}")
+    
+    logger.info("🚀 Loading Orpheus TTS model...")
 
     # Load SNAC model for audio decoding
     initialize_snac_model(device=SNAC_DEVICE)
 
-    # Load Orpheus TTS model
-    engine = OrpheusModelExtended(
-        model_name=MODEL_NAME,
-        dtype=DTYPE,
-        max_model_len=MAX_MODEL_LEN,
-        tensor_parallel_size=TENSOR_PARALLEL_SIZE,
-        gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
-        max_num_seqs=MAX_NUM_SEQS
-    )
+    # Load Orpheus TTS model using the unified engine factory
+    # This will use TensorRT-LLM by default, with fallback to vLLM
+    engine = create_tts_engine()
+    logger.info(f"✅ Engine created: {engine.get_backend_name()}")
     
     # Create thread pool executor for file I/O only (no more token decoding)
     executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
@@ -138,6 +136,8 @@ async def lifespan(app: FastAPI):
     logger.info("🔄 Shutting down Orpheus TTS model...")
     if executor:
         executor.shutdown(wait=True)
+    if engine:
+        await engine.shutdown()
     shutdown_snac_model()
     engine = None
     executor = None
@@ -259,19 +259,10 @@ async def stream_audio_generator(text: str, voice: str, temperature: Optional[fl
                                   max_tokens: Optional[int]):
     """
     Async generator that yields raw PCM audio chunks in real-time.
-    Uses the vLLM engine to generate tokens and decodes them to audio on-the-fly.
+    Uses the unified engine interface to generate tokens and decodes them to audio on-the-fly.
+    Works with both TensorRT-LLM and vLLM backends.
     """
-    import torch
-    from vllm import SamplingParams
     from audio_decoder import turn_token_into_id, convert_to_audio, TokenParsingError, TokenFormatError
-    
-    # Format prompt
-    adapted_prompt = f"{voice}: {text}"
-    prompt_tokens = engine.tokeniser(adapted_prompt, return_tensors="pt")
-    start_token = torch.tensor([[128259]], dtype=torch.int64)
-    end_tokens = torch.tensor([[128009, 128260, 128261, 128257]], dtype=torch.int64)
-    all_input_ids = torch.cat([start_token, prompt_tokens.input_ids, end_tokens], dim=1)
-    prompt_string = engine.tokeniser.decode(all_input_ids[0])
     
     # Use provided parameters or fall back to defaults
     temp = temperature if temperature is not None else DEFAULT_TEMPERATURE
@@ -279,23 +270,22 @@ async def stream_audio_generator(text: str, voice: str, temperature: Optional[fl
     rep_penalty = repetition_penalty if repetition_penalty is not None else DEFAULT_REPETITION_PENALTY
     max_tok = max_tokens if max_tokens is not None else DEFAULT_MAX_TOKENS
     
-    sampling_params = SamplingParams(
-        temperature=temp,
-        top_p=top_p_val,
-        max_tokens=max_tok,
-        stop_token_ids=[128258],
-        repetition_penalty=rep_penalty,
-    )
-    
     request_id = f"stream-{uuid.uuid4().hex[:8]}"
     
     # Token buffer for audio decoding
     buffer = []
     count = 0
     
-    # Generate and stream tokens
-    async for result in engine.engine.generate(prompt=prompt_string, sampling_params=sampling_params, request_id=request_id):
-        token_string = result.outputs[0].text
+    # Generate and stream tokens using unified engine interface
+    async for token_string in engine.generate_tokens_streaming(
+        prompt=text,
+        voice=voice,
+        request_id=request_id,
+        temperature=temp,
+        top_p=top_p_val,
+        repetition_penalty=rep_penalty,
+        max_tokens=max_tok,
+    ):
         
         try:
             token_id = turn_token_into_id(token_string, count)

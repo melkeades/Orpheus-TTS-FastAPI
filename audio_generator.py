@@ -6,11 +6,19 @@ import wave
 import logging
 import json
 from datetime import datetime
-from typing import Optional, Tuple, List, Dict, Literal
+from typing import Optional, Tuple, List, Dict, Literal, TYPE_CHECKING
 from concurrent.futures import ThreadPoolExecutor
 
-from orpheus_tts import OrpheusModel
-from vllm import AsyncEngineArgs, AsyncLLMEngine, SamplingParams
+# Engine imports - use new unified engine factory
+from engines import create_engine, get_engine_type, BaseOrpheusEngine
+from engines.engine_factory import get_available_backends
+
+# Keep vLLM SamplingParams import for backwards compatibility with generate_tokens_async
+try:
+    from vllm import SamplingParams as VLLMSamplingParams
+except ImportError:
+    VLLMSamplingParams = None
+
 from audio_decoder import (
     tokens_decoder, 
     AudioDecodingError, 
@@ -409,90 +417,80 @@ async def save_successful_audio_with_metadata(audio_chunks: list[bytes], text: s
         logger.error(f"Failed to save success log: {e}")
         return ""
 
-class OrpheusModelExtended(OrpheusModel):
-    """Extended OrpheusModel with additional vLLM parameters"""
-    
-    def __init__(self, model_name, dtype=torch.bfloat16, max_model_len=2048, tensor_parallel_size=1, gpu_memory_utilization=0.9, max_num_seqs=64, enable_chunked_prefill=True, enable_prefix_caching=True):
-        # Store additional parameters
-        self.max_model_len = max_model_len
-        self.tensor_parallel_size = tensor_parallel_size
-        self.gpu_memory_utilization = gpu_memory_utilization
-        self.enable_chunked_prefill = enable_chunked_prefill
-        self.enable_prefix_caching = enable_prefix_caching
-        self.max_num_seqs = max_num_seqs
-        # Call parent constructor with original parameters
-        super().__init__(model_name, dtype)
-    
-    def _setup_engine(self):
-        """Override to include additional vLLM parameters"""
-        # Map torch dtype to vLLM ModelDType literals
-        vllm_dtype: Literal["auto", "half", "float16", "bfloat16", "float", "float32"]
-        if self.dtype == torch.bfloat16:
-            vllm_dtype = "bfloat16"
-        elif self.dtype == torch.float16:
-            vllm_dtype = "float16"
-        elif self.dtype == torch.float32:
-            vllm_dtype = "float32"
-        else:
-            vllm_dtype = "bfloat16"  # default fallback
-        
-        engine_args = AsyncEngineArgs(
-            enforce_eager=False,
-            model=self.model_name,
-            dtype=vllm_dtype,
-            max_model_len=self.max_model_len,
-            tensor_parallel_size=self.tensor_parallel_size,
-            gpu_memory_utilization=self.gpu_memory_utilization,
-            enable_chunked_prefill=self.enable_chunked_prefill,
-            enable_prefix_caching=self.enable_prefix_caching,
-            max_num_seqs=self.max_num_seqs
-        )
-        return AsyncLLMEngine.from_engine_args(engine_args)
+# ============================================================================
+# Engine Creation Helper
+# ============================================================================
 
-async def generate_tokens_async(engine, prompt: str, voice: str, request_id: str, 
+def create_tts_engine() -> BaseOrpheusEngine:
+    """
+    Create TTS inference engine using the configured backend.
+    
+    Uses TTS_BACKEND environment variable to select backend:
+    - "tensorrt" (default): TensorRT-LLM for fastest inference
+    - "vllm": vLLM for broad compatibility
+    - "auto": Auto-select based on availability
+    
+    Returns:
+        Configured engine instance
+    """
+    backend = get_engine_type()
+    available = get_available_backends()
+    
+    logger.info(f"Creating TTS engine: backend={backend}, available={available}")
+    
+    return create_engine(backend)
+
+async def generate_tokens_async(engine: BaseOrpheusEngine, prompt: str, voice: str, request_id: str, 
                                temperature: Optional[float] = None, top_p: Optional[float] = None, 
                                repetition_penalty: Optional[float] = None, max_tokens: Optional[int] = None,
-                               default_temperature: float = 0.2, default_top_p: float = 0.9,
+                               default_temperature: float = 0.4, default_top_p: float = 0.9,
                                default_repetition_penalty: float = 1.1, default_max_tokens: int = 4096) -> list[str]:
-    """Generate tokens using the async vLLM engine directly"""
+    """
+    Generate tokens using the unified engine interface.
     
-    # Format prompt using the same logic as OrpheusModel
-    adapted_prompt = f"{voice}: {prompt}"
-    prompt_tokens = engine.tokeniser(adapted_prompt, return_tensors="pt")
-    start_token = torch.tensor([[128259]], dtype=torch.int64)
-    end_tokens = torch.tensor([[128009, 128260, 128261, 128257]], dtype=torch.int64)
-    all_input_ids = torch.cat([start_token, prompt_tokens.input_ids, end_tokens], dim=1)
-    prompt_string = engine.tokeniser.decode(all_input_ids[0])
+    This function works with both TensorRT-LLM and vLLM backends through
+    the BaseOrpheusEngine abstraction.
     
+    Args:
+        engine: The TTS inference engine (TensorRT or vLLM)
+        prompt: Text to synthesize
+        voice: Voice name (tara, leah, jess, leo, dan, mia, zac, zoe)
+        request_id: Unique request identifier
+        temperature: Sampling temperature override
+        top_p: Top-p sampling override
+        repetition_penalty: Repetition penalty override
+        max_tokens: Max tokens override
+        default_*: Default values if not overridden
+        
+    Returns:
+        List of generated token strings
+    """
     # Use provided parameters or fall back to defaults
-    temperature = temperature if temperature is not None else default_temperature
-    top_p = top_p if top_p is not None else default_top_p
-    repetition_penalty = repetition_penalty if repetition_penalty is not None else default_repetition_penalty
-    max_tokens = max_tokens if max_tokens is not None else default_max_tokens
+    effective_temp = temperature if temperature is not None else default_temperature
+    effective_top_p = top_p if top_p is not None else default_top_p
+    effective_rep_penalty = repetition_penalty if repetition_penalty is not None else default_repetition_penalty
+    effective_max_tokens = max_tokens if max_tokens is not None else default_max_tokens
     
-    # Set up sampling parameters with configurable values
-    sampling_params = SamplingParams(
-        temperature=temperature,
-        top_p=top_p,
-        max_tokens=max_tokens,
-        stop_token_ids=[128258],
-        repetition_penalty=repetition_penalty,
+    logger.debug(f"Using sampling params - temp: {effective_temp}, top_p: {effective_top_p}, "
+                f"max_tokens: {effective_max_tokens}, rep_penalty: {effective_rep_penalty}")
+    
+    # Use the unified engine interface
+    tokens = await engine.generate_tokens_async(
+        prompt=prompt,
+        voice=voice,
+        request_id=request_id,
+        temperature=effective_temp,
+        top_p=effective_top_p,
+        repetition_penalty=effective_rep_penalty,
+        max_tokens=effective_max_tokens,
     )
-    
-    logger.debug(f"Using sampling params - temp: {temperature}, top_p: {top_p}, "
-                f"max_tokens: {max_tokens}, rep_penalty: {repetition_penalty}")
-    
-    # Generate tokens using async engine
-    tokens = []
-    async for result in engine.engine.generate(prompt=prompt_string, sampling_params=sampling_params, request_id=request_id):
-        tokens.append(result.outputs[0].text)
     
     return tokens
 
-async def generate_speech_tokens_with_retry(engine, prompt: str, voice: str, request_id: str, 
+async def generate_speech_tokens_with_retry(engine: BaseOrpheusEngine, prompt: str, voice: str, request_id: str, 
                                           temperature: Optional[float] = None, top_p: Optional[float] = None,
                                           repetition_penalty: Optional[float] = None, max_tokens: Optional[int] = None,
-                                          default_temperature: float = 0.2, default_top_p: float = 0.9,
+                                          default_temperature: float = 0.4, default_top_p: float = 0.9,
                                           default_repetition_penalty: float = 1.1, default_max_tokens: int = 4096,
                                           executor: Optional[ThreadPoolExecutor] = None) -> tuple[list[bytes], dict]:
     """Generate speech tokens with retry logic for audio decoding errors"""
@@ -820,13 +818,13 @@ async def generate_speech_tokens_with_retry(engine, prompt: str, voice: str, req
     else:
         raise AudioDecodingError(f"Token generation failed after {MAX_RETRIES} attempts. Last error: {last_error}")
 
-async def generate_speech_tokens_direct(engine, prompt: str, voice: str, 
+async def generate_speech_tokens_direct(engine: BaseOrpheusEngine, prompt: str, voice: str, 
                                       temperature: Optional[float] = None, top_p: Optional[float] = None,
                                       repetition_penalty: Optional[float] = None, max_tokens: Optional[int] = None,
-                                      default_temperature: float = 0.2, default_top_p: float = 0.9,
+                                      default_temperature: float = 0.4, default_top_p: float = 0.9,
                                       default_repetition_penalty: float = 1.1, default_max_tokens: int = 4096,
                                       executor: Optional[ThreadPoolExecutor] = None) -> tuple[list[bytes], dict]:
-    """Generate speech tokens using direct async vLLM engine access with retry logic"""
+    """Generate speech tokens using direct async engine access with retry logic"""
     try:
         # Generate unique request ID
         request_id = f"req-{uuid.uuid4().hex[:8]}"
@@ -862,10 +860,10 @@ def combine_token_chunks(token_chunks_list: list[list[bytes]]) -> list[bytes]:
     # logger.info(f"Combined {len(token_chunks_list)} batches into {total_chunks} total chunks")
     return combined_chunks
 
-async def generate_speech_chunks(engine, text_chunks: list[str], voice: str, 
+async def generate_speech_chunks(engine: BaseOrpheusEngine, text_chunks: list[str], voice: str, 
                                temperature: Optional[float] = None, top_p: Optional[float] = None,
                                repetition_penalty: Optional[float] = None, max_tokens: Optional[int] = None,
-                               default_temperature: float = 0.2, default_top_p: float = 0.9,
+                               default_temperature: float = 0.4, default_top_p: float = 0.9,
                                default_repetition_penalty: float = 1.1, default_max_tokens: int = 4096,
                                executor: Optional[ThreadPoolExecutor] = None) -> tuple[list[bytes], dict]:
     """
